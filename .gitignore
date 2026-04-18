@@ -1,0 +1,5 @@
+helpdesk-chroma-data/
+chroma-data/
+hf-cache/
+__pycache__/
+*.pyc

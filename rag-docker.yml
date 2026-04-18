@@ -1,0 +1,111 @@
+name: helpdesk-rag
+
+# Helpdesk RAG stack: self-contained; reuses the existing Ollama instance
+# running on the host (agentic stack) via host.docker.internal:11434.
+#
+# Start:  docker compose -f rag-docker.yml up -d
+# Stop:   docker compose -f rag-docker.yml down
+
+services:
+  chromadb:
+    image: chromadb/chroma:latest
+    container_name: helpdesk-chromadb
+    restart: unless-stopped
+    ports:
+      - "8100:8000"        # host 8100 → avoids clash with agentic stack's 8000
+    environment:
+      - CHROMA_SERVER_HOST=0.0.0.0
+      - CHROMA_SERVER_HTTP_PORT=8000
+      - ALLOW_RESET=true
+      - ANONYMIZED_TELEMETRY=false
+    volumes:
+      - ./helpdesk-chroma-data:/data
+    networks:
+      - helpdesk_net
+
+  embedding-service:
+    build:
+      context: ./embedding-service
+      dockerfile: Dockerfile
+    container_name: helpdesk-embedder
+    restart: unless-stopped
+    ports:
+      - "8101:8001"        # host 8101 → avoids clash with agentic stack's 8001
+    environment:
+      - MODEL_NAME=MongoDB/mdbr-leaf-ir
+      - HF_HOME=/cache/huggingface
+      - TRANSFORMERS_CACHE=/cache/huggingface
+    volumes:
+      - ./hf-cache:/cache/huggingface
+    networks:
+      - helpdesk_net
+
+  streamlit-app:
+    build:
+      context: ./streamlit-app
+      dockerfile: Dockerfile
+    container_name: helpdesk-streamlit
+    restart: unless-stopped
+    ports:
+      - "8502:8501"        # host 8502 → avoids clash with agentic stack's 8501
+    environment:
+      - EMBEDDING_URL=http://embedding-service:8001
+      - CHROMADB_HOST=chromadb
+      - CHROMADB_PORT=8000
+      - OLLAMA_URL=http://host.docker.internal:11434   # use my existing Ollama
+      - OLLAMA_MODEL=qwen3:8b
+    volumes:
+      - ./data:/data          # shared CSV files (raw.csv in, train/test/results out)
+      - ./scripts:/scripts    # ingest.py and evaluate.py
+    depends_on:
+      - chromadb
+      - embedding-service
+    networks:
+      - helpdesk_net
+
+  ollama:
+    image: ollama/ollama:latest
+    container_name: ollama
+    environment:
+      - OLLAMA_KEEP_ALIVE=-1
+      - OLLAMA_MAX_LOADED_MODELS=2
+      - OLLAMA_NUM_PARALLEL=2
+      - OLLAMA_NUM_CTX=4096
+
+    # REMOVE IF NOT NVIDIA GPU
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    ports:
+      - "11434:11434"
+    volumes:
+      - ./ollama:/root/.ollama
+    restart: unless-stopped
+    networks:
+      - helpdesk_net
+
+  ollama-init:
+    # THIS CONTAINER ONLY EXISTS TO PULL THE MODEL AND SHUT OFF
+    image: ollama/ollama:latest
+    container_name: ollama-init
+    restart: no
+    depends_on:
+      - ollama
+    environment:
+      - OLLAMA_HOST=http://ollama:11434
+    entrypoint: |
+      sh -c "
+        sleep 10 &&
+        ollama pull qwen3:8b       # 5.2 Gb file, RAM usage: 8 Gb
+      "
+    networks:
+      - helpdesk_net
+
+networks:
+  helpdesk_net:
+    name: helpdesk_net
+    driver: bridge
